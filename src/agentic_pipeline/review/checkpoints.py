@@ -28,6 +28,19 @@ class CheckpointType(Enum):
 class ApprovalStatus(Enum):
     """Approval status options"""
     PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    REVISION_REQUESTED = "revision_requested"
+    ESCALATED = "escalated"
+    EXPIRED = "expired"
+
+
+# Statuses a reviewer may submit as a vote
+VOTE_STATUSES = {
+    ApprovalStatus.APPROVED,
+    ApprovalStatus.REJECTED,
+    ApprovalStatus.REVISION_REQUESTED,
+}
 
 class CheckpointStatus(Enum):
     """Status of a checkpoint"""
@@ -300,14 +313,36 @@ class HumanCheckpointManager:
         """
         
         session = self.active_sessions.get(request_id)
-        if not session:
-            raise ValueError(f"No active session for request {request_id}")
-        
+        if not session or session.status not in (ApprovalStatus.PENDING, ApprovalStatus.ESCALATED):
+            raise ValueError(f"No open session for request {request_id}")
+
+        if status not in VOTE_STATUSES:
+            raise ValueError(f"{status} is not a vote; use approved, rejected or revision_requested")
+
+        # Only registered reviewers with a role allowed for this checkpoint type
+        # may vote. Admins may always decide.
+        reviewer = self.reviewers.get(reviewer_id)
+        if reviewer is None:
+            raise PermissionError(f"Unknown reviewer {reviewer_id!r}: register reviewers before they vote")
+        role = ReviewerRole(reviewer["role"])
+        rules = self.approval_rules.get(session.request.checkpoint_type, {})
+        allowed_roles = set(rules.get("required_roles", [])) | {ReviewerRole.ADMIN}
+        if session.status == ApprovalStatus.ESCALATED and role != ReviewerRole.ADMIN:
+            raise PermissionError(f"Request {request_id} is escalated: only admins may decide")
+        if role not in allowed_roles:
+            raise PermissionError(
+                f"Reviewer {reviewer_id!r} with role {role.value!r} may not decide on "
+                f"{session.request.checkpoint_type.value}")
+
+        # One vote per reviewer: a new vote replaces the reviewer's earlier one,
+        # so a single person cannot reach the approval quorum alone.
+        session.feedbacks = [f for f in session.feedbacks if f.reviewer_id != reviewer_id]
+
         # Create feedback
         feedback = ReviewFeedback(
             request_id=request_id,
             reviewer_id=reviewer_id,
-            reviewer_role=ReviewerRole(self.reviewers.get(reviewer_id, {}).get("role", "reviewer")),
+            reviewer_role=role,
             status=status,
             comments=comments,
             annotations=annotations or [],
@@ -327,7 +362,7 @@ class HumanCheckpointManager:
     async def _check_consensus(self, session: CheckpointSession) -> None:
         """Check if consensus has been reached"""
         
-        if session.status != ApprovalStatus.PENDING:
+        if session.status not in (ApprovalStatus.PENDING, ApprovalStatus.ESCALATED):
             return
         
         approvals = [f for f in session.feedbacks if f.status == ApprovalStatus.APPROVED]
@@ -408,9 +443,10 @@ class HumanCheckpointManager:
         
         # Update average review time
         total_reviews = self.metrics["approved"] + self.metrics["rejected"] + self.metrics["revisions"]
-        self.metrics["avg_review_time"] = (
-            (self.metrics["avg_review_time"] * (total_reviews - 1) + review_time) / total_reviews
-        )
+        if total_reviews:
+            self.metrics["avg_review_time"] = (
+                (self.metrics["avg_review_time"] * (total_reviews - 1) + review_time) / total_reviews
+            )
         
         # Create final decision
         session.final_decision = {
@@ -464,6 +500,8 @@ class HumanCheckpointManager:
         current_time = datetime.utcnow()
         
         for request_id, session in list(self.active_sessions.items()):
+            if session.status != ApprovalStatus.PENDING:
+                continue
             if session.request.deadline and current_time > session.request.deadline:
                 # Check for auto-approval
                 if session.request.auto_approve_after:
@@ -660,70 +698,53 @@ class HumanCheckpointManager:
     
     async def wait_for_checkpoint(
         self,
-        campaign_id: str,
-        checkpoint_id: str,
-        timeout: int = 300
-    ) -> 'CheckpointSession':
+        request_id: str,
+        timeout: float = 300,
+        poll_interval: float = 1.0
+    ) -> "CheckpointResponse":
         """
-        Wait for a human checkpoint response
-        Returns the checkpoint session with the response
+        Wait until reviewers have decided on a checkpoint request.
+
+        Fails closed: an unknown request raises KeyError, and a request that is
+        still undecided when the timeout runs out returns TIMEOUT – never an
+        approval.
         """
-        # Check if there's an existing session
-        session_id = f"{campaign_id}_{checkpoint_id}"
-        
-        if session_id in self.active_sessions:
-            session = self.active_sessions[session_id]
-        else:
-            # Create a new session if it doesn't exist
-            # This would normally come from the checkpoint request
-            # For now, return a mock approved response
-            from dataclasses import dataclass
-            
-            @dataclass
-            class MockResponse:
-                status: CheckpointStatus = CheckpointStatus.APPROVED
-                data: Dict[str, Any] = field(default_factory=dict)
-            
-            # Create appropriate response based on checkpoint type
-            response = MockResponse()
-            if checkpoint_id == "refinement_approval":
-                response.data = {"action": "approve_for_creation"}
-            elif checkpoint_id == "asset_approval":
-                response.data = {"action": "approve_all"}
-            elif checkpoint_id == "final_approval":
-                response.data = {"action": "approve_and_deliver"}
-            else:
-                response.data = {"action": "approve_all"}
-            
-            return response
-        
-        # Wait for the session to complete with timeout
-        start_time = datetime.utcnow()
-        while True:
-            if session.status != ApprovalStatus.PENDING:
-                # Session completed
-                response = MockResponse()
-                if session.status == ApprovalStatus.APPROVED:
-                    response.status = CheckpointStatus.APPROVED
-                    response.data = session.final_decision or {"action": "approve_all"}
-                elif session.status == ApprovalStatus.REJECTED:
-                    response.status = CheckpointStatus.REJECTED
-                    response.data = {"action": "reject", "reason": session.final_decision}
-                elif session.status == ApprovalStatus.REVISION_REQUESTED:
-                    response.status = CheckpointStatus.REVISION_REQUESTED
-                    response.data = {"action": "request_changes", "feedback": session.final_decision}
-                return response
-            
-            # Check timeout
-            elapsed = (datetime.utcnow() - start_time).total_seconds()
-            if elapsed > timeout:
-                response = MockResponse()
-                response.status = CheckpointStatus.TIMEOUT
-                response.data = {"action": "timeout"}
-                return response
-            
-            # Wait a bit before checking again
-            await asyncio.sleep(1)
+        session = self._find_session(request_id)
+        if session is None:
+            raise KeyError(f"Unknown checkpoint request {request_id}")
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while session.status in (ApprovalStatus.PENDING, ApprovalStatus.ESCALATED):
+            if asyncio.get_running_loop().time() >= deadline:
+                return CheckpointResponse(CheckpointStatus.TIMEOUT, {"action": "timeout"})
+            await asyncio.sleep(poll_interval)
+
+        mapping = {
+            ApprovalStatus.APPROVED: (CheckpointStatus.APPROVED, "approve"),
+            ApprovalStatus.REJECTED: (CheckpointStatus.REJECTED, "reject"),
+            ApprovalStatus.REVISION_REQUESTED: (CheckpointStatus.REVISION_REQUESTED, "request_changes"),
+            ApprovalStatus.ESCALATED: (CheckpointStatus.ESCALATED, "escalated"),
+            ApprovalStatus.EXPIRED: (CheckpointStatus.EXPIRED, "expired"),
+        }
+        status, action = mapping[session.status]
+        return CheckpointResponse(status, {"action": action, "decision": session.final_decision})
+
+    def _find_session(self, request_id: str) -> Optional[CheckpointSession]:
+        """Active or completed session for a request id."""
+        if request_id in self.active_sessions:
+            return self.active_sessions[request_id]
+        for sessions in self.session_history.values():
+            for session in sessions:
+                if session.request.request_id == request_id:
+                    return session
+        return None
+
+
+@dataclass
+class CheckpointResponse:
+    """Outcome of waiting for a checkpoint"""
+    status: CheckpointStatus
+    data: Dict[str, Any] = field(default_factory=dict)
 
 
 # Singleton instance

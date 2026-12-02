@@ -32,10 +32,15 @@ class IterativeCheckpointSystem:
     Enables multiple review cycles with human feedback
     """
     
-    def __init__(self, redis_client=None, websocket_manager=None):
+    def __init__(self, redis_client=None, websocket_manager=None,
+                 timeout_decision: "CheckpointDecision" = None, poll_interval: float = 2.0):
         self.redis_client = redis_client
         self.websocket_manager = websocket_manager
         self.checkpoint_timeout = 300  # 5 minutes default
+        # Fail closed: without a human decision the checkpoint is rejected,
+        # never approved. Pass CheckpointDecision.APPROVE explicitly to opt out.
+        self.timeout_decision = timeout_decision or CheckpointDecision.REJECT
+        self.poll_interval = poll_interval
         self.max_iterations = 5  # Maximum iterations per checkpoint
         
         # Checkpoint configuration
@@ -252,7 +257,8 @@ class IterativeCheckpointSystem:
         )
     
     async def _store_checkpoint(self, checkpoint_id: str, data: Dict):
-        """Store checkpoint in Redis"""
+        """Store checkpoint in memory and, if configured, in Redis"""
+        self.active_checkpoints[checkpoint_id] = data
         if self.redis_client:
             key = f"checkpoint:{checkpoint_id}"
             await self.redis_client.set(
@@ -260,9 +266,6 @@ class IterativeCheckpointSystem:
                 json.dumps(data),
                 ex=3600  # 1 hour expiry
             )
-            
-            # Also store in active checkpoints
-            self.active_checkpoints[checkpoint_id] = data
     
     async def _notify_checkpoint(self, campaign_id: str, checkpoint_data: Dict):
         """Notify about checkpoint via WebSocket"""
@@ -299,7 +302,7 @@ class IterativeCheckpointSystem:
         start_time = datetime.utcnow()
         response_key = f"checkpoint:{checkpoint_id}:response"
         
-        while (datetime.utcnow() - start_time).seconds < timeout:
+        while (datetime.utcnow() - start_time).total_seconds() < timeout:
             # Check Redis for response
             if self.redis_client:
                 response_data = await self.redis_client.get(response_key)
@@ -314,12 +317,12 @@ class IterativeCheckpointSystem:
                 if checkpoint.get("status") != "pending":
                     return checkpoint.get("response")
             
-            await asyncio.sleep(2)  # Check every 2 seconds
+            await asyncio.sleep(self.poll_interval)
         
         logger.warning(f"⏱️ Timeout waiting for decision on {checkpoint_id}")
         return {
-            "decision": CheckpointDecision.APPROVE.value,  # Auto-approve on timeout
-            "auto_approved": True,
+            "decision": self.timeout_decision.value,
+            "auto_approved": self.timeout_decision == CheckpointDecision.APPROVE,
             "reason": "timeout"
         }
     
@@ -332,18 +335,18 @@ class IterativeCheckpointSystem:
     ) -> Dict:
         """Process human decision and prepare result"""
         
-        # Handle None decision
+        # No usable decision -> fail closed
         if decision is None:
             decision = {
-                "decision": CheckpointDecision.APPROVE.value,
-                "auto_approved": True,
+                "decision": self.timeout_decision.value,
+                "auto_approved": self.timeout_decision == CheckpointDecision.APPROVE,
                 "reason": "no_response"
             }
         
         result = {
             "checkpoint_id": checkpoint_id,
             "iteration": checkpoint_data["iteration"],
-            "decision": decision.get("decision", CheckpointDecision.APPROVE.value),
+            "decision": decision.get("decision", self.timeout_decision.value),
             "feedback": decision.get("feedback", {}),
             "timestamp": datetime.utcnow().isoformat(),
             "auto_approved": decision.get("auto_approved", False)
@@ -622,6 +625,7 @@ class IterativeCheckpointSystem:
             "feedback": feedback or {},
             "timestamp": datetime.utcnow().isoformat()
         }
+        self._record_response(checkpoint_id, response)
         
         if self.redis_client:
             response_key = f"checkpoint:{checkpoint_id}:response"
@@ -644,6 +648,7 @@ class IterativeCheckpointSystem:
             "feedback": feedback,
             "timestamp": datetime.utcnow().isoformat()
         }
+        self._record_response(checkpoint_id, response)
         
         if self.redis_client:
             response_key = f"checkpoint:{checkpoint_id}:response"
@@ -654,3 +659,46 @@ class IterativeCheckpointSystem:
             )
         
         return response
+
+    async def reject_checkpoint(
+        self,
+        checkpoint_id: str,
+        feedback: Dict = None
+    ):
+        """Reject a checkpoint with optional feedback"""
+        response = {
+            "decision": CheckpointDecision.REJECT.value,
+            "feedback": feedback or {},
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        self._record_response(checkpoint_id, response)
+
+        if self.redis_client:
+            response_key = f"checkpoint:{checkpoint_id}:response"
+            await self.redis_client.set(
+                response_key,
+                json.dumps(response),
+                ex=300
+            )
+
+        return response
+
+    def _record_response(self, checkpoint_id: str, response: Dict) -> None:
+        """Hand a human decision to a waiting checkpoint (in-memory path)"""
+        checkpoint = self.active_checkpoints.get(checkpoint_id)
+        if checkpoint is None:
+            if self.redis_client:
+                return  # another process owns it; the Redis key carries the decision
+            raise KeyError(f"Unknown checkpoint {checkpoint_id}")
+        if checkpoint.get("status") != "pending":
+            raise ValueError(f"Checkpoint {checkpoint_id} is already decided")
+        checkpoint["status"] = "decided"
+        checkpoint["response"] = response
+
+    def get_pending_checkpoints(self, campaign_id: str = None) -> List[str]:
+        """Ids of checkpoints that are waiting for a human decision"""
+        return [
+            cid for cid, data in self.active_checkpoints.items()
+            if data.get("status") == "pending"
+            and (campaign_id is None or data.get("campaign_id") == campaign_id)
+        ]
