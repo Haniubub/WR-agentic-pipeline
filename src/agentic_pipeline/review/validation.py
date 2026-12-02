@@ -13,7 +13,6 @@ from datetime import datetime, timedelta
 import json
 import hashlib
 from collections import defaultdict
-import numpy as np
 
 logger = logging.getLogger(__name__)
 

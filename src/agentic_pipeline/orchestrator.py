@@ -9,7 +9,10 @@ from enum import Enum
 import asyncio
 from abc import ABC, abstractmethod
 import json
+import logging
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 class DiamondPhase(Enum):
@@ -639,7 +642,7 @@ class MultiAgentOrchestrator:
         }
         
         # Phase 1: DISCOVER (Divergent)
-        print("🔷 DISCOVER PHASE: Exploring possibilities...")
+        logger.info("DISCOVER phase: exploring possibilities")
         orchestrator_result = await self.agents['orchestrator'].execute(context)
         self.results_history.append(orchestrator_result)
         context['workflow'] = orchestrator_result.output
@@ -649,7 +652,7 @@ class MultiAgentOrchestrator:
         context['research'] = research_result.output
         
         # Phase 2: DEFINE (Convergent)
-        print("🔶 DEFINE PHASE: Defining the approach...")
+        logger.info("DEFINE phase: defining the approach")
         context['previous_results'] = self.results_history
         script_result = await self.agents['scriptwriter'].execute(context)
         self.results_history.append(script_result)
@@ -657,7 +660,7 @@ class MultiAgentOrchestrator:
         
         # Consistency check
         if script_result.consistency_score < self.consistency_threshold:
-            print(f"⚠️ Consistency below threshold: {script_result.consistency_score}")
+            logger.warning("Consistency below threshold: %.2f", script_result.consistency_score)
             # Retry with adjustments
             script_result = await self._retry_with_consistency(
                 self.agents['scriptwriter'],
@@ -665,13 +668,13 @@ class MultiAgentOrchestrator:
             )
         
         # Phase 3: DEVELOP (Divergent)
-        print("🔷 DEVELOP PHASE: Generating solutions...")
+        logger.info("DEVELOP phase: generating solutions")
         assets_result = await self.agents['asset_generator'].execute(context)
         self.results_history.append(assets_result)
         context['assets'] = assets_result.output
         
         # Phase 4: DELIVER (Convergent)
-        print("🔶 DELIVER PHASE: Finalizing output...")
+        logger.info("DELIVER phase: finalizing output")
         composition_result = await self.agents['composer'].execute(context)
         self.results_history.append(composition_result)
         
